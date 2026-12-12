@@ -757,10 +757,10 @@
     });
   })();
 
-  // ===== Submit form pendaftaran P3H ke backend Google Apps Script =====
-  //
-  // GANTI URL DI BAWAH INI dengan Web App URL hasil deploy Apps Script Anda.
-  // Lihat panduan setup lengkap yang disertakan terpisah (SETUP-BACKEND.md).
+  // ===== Submit form pendaftaran P3H ke backend Google Apps Script (v2.0.0) =====
+  // Payload: nama, whatsapp, email, provinsi, kota, pendidikan, ktp, rekening, ijazah, pasfoto
+  // (sama persis dengan doPost di Code.gs v2.0.0).
+  // URL Web App: TIDAK berubah bila Bapak memakai "Manage deployments → Edit → New version".
   const GAS_WEB_APP_URL = 'https://script.google.com/macros/s/AKfycbylEenk_FPJLH-pCG8F4VO-ZW2Y8ikmSpd3DhoqOsac9M3o4KWIiOFceZSoDWUd8aU/exec';
 
   (function(){
@@ -768,11 +768,31 @@
     if(!form) return;
     const btn = document.getElementById('btn-submit-p3h');
     const msg = document.getElementById('form-msg-p3h');
-    const MAX_DIMENSION = 1600; // px, gambar dikompres dulu sebelum dikirim biar hemat kuota Drive & lebih cepat upload
+    const MAX_DIMENSION = 1600;   // px, gambar dikompres dulu sebelum dikirim
+    const BATAS_WAKTU_MS = 120000; // 2 menit (upload 4 berkas di sinyal lemah)
 
     function showMsg(type, text){
       msg.textContent = text;
       msg.className = 'form-msg show ' + type;
+    }
+
+    // Sama dengan normalisasiHp() di Code.gs: 0812.., 62812.., +62 812.., 812.. -> 0812..
+    function normalisasiHp(raw){
+      let d = String(raw || '').replace(/\D/g, '');
+      if(d.indexOf('00') === 0) d = d.slice(2);
+      if(d.indexOf('62') === 0) d = d.slice(2);
+      d = d.replace(/^0+/, '');
+      return /^8\d{7,11}$/.test(d) ? '0' + d : null;
+    }
+
+    // Rapikan nomor saat kolom WA ditinggalkan, supaya pendaftar melihat format yang benar.
+    const inputWa = form.querySelector('[name="whatsapp"]');
+    if(inputWa){
+      inputWa.addEventListener('blur', ()=>{
+        const n = normalisasiHp(inputWa.value);
+        if(n) { inputWa.value = n; inputWa.setCustomValidity(''); }
+      });
+      inputWa.addEventListener('input', ()=> inputWa.setCustomValidity(''));
     }
 
     // Kompres & convert gambar ke base64 JPEG. PDF dikirim apa adanya (base64 langsung).
@@ -797,11 +817,13 @@
             }
             const canvas = document.createElement('canvas');
             canvas.width = w; canvas.height = h;
-            canvas.getContext('2d').drawImage(img, 0, 0, w, h);
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, w, h); // PNG transparan -> latar putih
+            ctx.drawImage(img, 0, 0, w, h);
             const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
             resolve({name: file.name.replace(/\.[^.]+$/, '') + '.jpg', type:'image/jpeg', data: dataUrl});
           };
-          img.onerror = reject;
+          img.onerror = ()=> reject(new Error('Gambar "' + file.name + '" tidak bisa dibaca. Coba foto ulang.'));
           img.src = e.target.result;
         };
         reader.onerror = reject;
@@ -809,66 +831,79 @@
       });
     }
 
+    const ambilFile = (id)=>{ const el = document.getElementById(id); return el && el.files ? el.files[0] : null; };
+
     form.addEventListener('submit', function(e){
       e.preventDefault();
       msg.className = 'form-msg';
 
-      // Honeypot: kalau field jebakan bot ini terisi, diam-diam batalkan submit
+      // Honeypot: kalau field jebakan bot terisi, diam-diam batalkan submit
       const hp = document.getElementById('bot-field');
       if(hp && hp.value){ return; }
 
-      if(!form.reportValidity()) return;
-
-      if(GAS_WEB_APP_URL.indexOf('PASTE_URL_WEB_APP_ANDA_DI_SINI') !== -1){
-        showMsg('err', '⚠️ Backend belum disetel. Admin: isi GAS_WEB_APP_URL di index.html sesuai panduan SETUP-BACKEND.md.');
-        return;
+      // Validasi nomor WA sebelum upload berkas (hemat kuota pendaftar)
+      const waBersih = normalisasiHp(inputWa ? inputWa.value : '');
+      if(inputWa && !waBersih){
+        inputWa.setCustomValidity('Nomor WhatsApp tidak valid. Contoh: 081234567890');
       }
+      if(!form.reportValidity()) return;
+      inputWa.value = waBersih;
 
       const originalLabel = btn.textContent;
       btn.disabled = true;
-      btn.textContent = 'Mengirim data...';
+      btn.textContent = 'Mengirim data... (jangan tutup halaman)';
 
       const fd = new FormData(form);
+      const ctrl = new AbortController();
+      const timer = setTimeout(()=> ctrl.abort(), BATAS_WAKTU_MS);
+
       Promise.all([
-        fileToPayload(document.getElementById('f_ktp').files[0]),
-        fileToPayload(document.getElementById('f_rekening').files[0]),
-        fileToPayload(document.getElementById('f_ijazah').files[0]),
-        fileToPayload(document.getElementById('f_pasfoto').files[0])
+        fileToPayload(ambilFile('f_ktp')),
+        fileToPayload(ambilFile('f_rekening')),
+        fileToPayload(ambilFile('f_ijazah')),
+        fileToPayload(ambilFile('f_pasfoto'))
       ]).then(([ktp, rekening, ijazah, pasfoto])=>{
         const payload = {
-          nama: fd.get('nama_lengkap') || '',
-          whatsapp: fd.get('whatsapp') || '',
-          email: fd.get('email') || '',
-          provinsi: fd.get('provinsi') || '',
-          kota: fd.get('kota_kabupaten') || '',
-          pendidikan: fd.get('pendidikan') || '',
-          files: { ktp, rekening, ijazah, pasfoto }
+          nama:       String(fd.get('nama_lengkap') || '').trim(),
+          whatsapp:   waBersih,
+          email:      String(fd.get('email') || '').trim(),
+          provinsi:   String(fd.get('provinsi') || '').trim(),
+          kota:       String(fd.get('kota_kabupaten') || '').trim(),
+          pendidikan: String(fd.get('pendidikan') || '').trim(),
+          ktp, rekening, ijazah, pasfoto
         };
-
         return fetch(GAS_WEB_APP_URL, {
           method: 'POST',
-          body: JSON.stringify(payload) // tanpa header Content-Type khusus -> hindari preflight CORS
+          body: JSON.stringify(payload), // tanpa header Content-Type -> text/plain, tanpa preflight CORS
+          signal: ctrl.signal
         });
       })
-      .then(res=> res.json())
+      .then(res=>{
+        if(!res.ok) throw new Error('Server membalas HTTP ' + res.status);
+        return res.json();
+      })
       .then(json=>{
         if(json.result === 'success'){
-          showMsg('ok', '✅ Pendaftaran berhasil dikirim! Tim LP3H Darussunah akan segera menghubungi Anda via WhatsApp.');
+          showMsg('ok', '✅ Pendaftaran berhasil dikirim! Admin LP3H Darussunah akan menghubungi Anda via WhatsApp ' + waBersih + '.');
           form.reset();
           document.querySelectorAll('.file-drop').forEach(d=>{
             d.classList.remove('filled','error');
-            d.querySelector('.fname').textContent = d.querySelector('.fname').dataset.default;
+            const f = d.querySelector('.fname'); if(f) f.textContent = f.dataset.default;
           });
           document.querySelectorAll('.file-note').forEach(n=>{ n.textContent=''; n.classList.remove('error'); });
         } else {
-          throw new Error(json.message || 'unknown error');
+          throw new Error(json.message || 'Terjadi kesalahan.');
         }
       })
       .catch((err)=>{
         console.error(err);
-        showMsg('err', '❌ Gagal mengirim data. Periksa koneksi internet Anda dan coba lagi, atau hubungi kami langsung via WhatsApp.');
+        const alasan = err && err.name === 'AbortError'
+          ? 'Koneksi terlalu lambat (lebih dari 2 menit).'
+          : (err && err.message ? err.message : 'Koneksi bermasalah.');
+        showMsg('err', '❌ Gagal mengirim data: ' + alasan + ' Silakan coba lagi, atau hubungi kami langsung via WhatsApp.');
       })
       .finally(()=>{
+        clearTimeout(timer);
         btn.disabled = false;
         btn.textContent = originalLabel;
       });
